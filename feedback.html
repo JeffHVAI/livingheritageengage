@@ -583,6 +583,7 @@ a { color: var(--green-text); text-underline-offset: .2em; }
 
   form.addEventListener('submit', function (e) {
     e.preventDefault();
+    if (submitBtn.disabled) return;
     errorEl.hidden = true;
 
     var tags = Array.prototype.slice.call(form.querySelectorAll('input[name="tags"]:checked')).map(function (el) {
@@ -637,13 +638,26 @@ a { color: var(--green-text); text-underline-offset: .2em; }
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(record)
       })
-      .then(function (res) { return res.ok; })
-      .catch(function () { return false; })
-      .then(function (ok) {
+      .then(function (res) {
+        if (!res.ok) {
+          return res.json().catch(function () { return {}; }).then(function (data) {
+            throw new Error(data.error || 'Could not save feedback right now. Please try again.');
+          });
+        }
+        return true;
+      })
+      .then(function () {
+        try { localStorage.removeItem('lh_pending_vote'); } catch (err) {}
         submitBtn.disabled = false;
-        showThanks(ok);
+        showThanks(true);
+      })
+      .catch(function (err) {
+        submitBtn.disabled = false;
+        errorEl.textContent = err && err.message ? err.message : 'Unable to reach the server. Please try again.';
+        errorEl.hidden = false;
       });
     } else {
+      try { localStorage.removeItem('lh_pending_vote'); } catch (err) {}
       submitBtn.disabled = false;
       showThanks(false);
     }

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import base64
 import csv
+import hmac
 import html
 import io
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -95,8 +97,99 @@ def write_data_atomic(data: dict) -> None:
     tmp_file.replace(DATA_FILE)
 
 
+ALLOWED_STATIC_FILES = {"/index.html", "/feedback.html", "/challenger.html"}
+ALLOWED_VOTES = {"up", "down"}
+ALLOWED_STATUSES = {"vote_only", "completed"}
+ALLOWED_RECOMMEND = {"yes", "maybe", "no"}
+ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+
+
+def sanitize_csv_cell(value: object) -> str:
+    """Neutralize spreadsheet formula injection in CSV exports."""
+    text = str(value if value is not None else "")
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
+
+
+def validate_submission_payload(payload: dict) -> tuple[dict | None, str | None]:
+    """Validate and normalize /api/feedback payload while preserving Power Automate contract."""
+    if not isinstance(payload, dict):
+        return None, "Expected JSON object"
+
+    raw_id = payload.get("id")
+    sub_id = str(raw_id).strip() if raw_id is not None else ""
+    if sub_id and not ID_PATTERN.match(sub_id):
+        return None, "Invalid submission id"
+
+    vote = payload.get("vote")
+    if vote is not None:
+        if not isinstance(vote, str) or vote not in ALLOWED_VOTES:
+            return None, "Invalid vote value"
+
+    status = payload.get("status")
+    if status is None:
+        status = "completed"
+    elif not isinstance(status, str) or status not in ALLOWED_STATUSES:
+        return None, "Invalid status value"
+
+    usefulness = payload.get("usefulness")
+    if usefulness is not None:
+        if isinstance(usefulness, bool) or not isinstance(usefulness, (int, float)) or int(usefulness) != usefulness or not (1 <= int(usefulness) <= 5):
+            return None, "Usefulness must be an integer between 1 and 5"
+        usefulness = int(usefulness)
+
+    recommend = payload.get("recommendToMuseums")
+    if recommend is not None:
+        if not isinstance(recommend, str) or recommend not in ALLOWED_RECOMMEND:
+            return None, "Invalid recommendToMuseums value"
+
+    raw_tags = payload.get("tags")
+    tags: list[str] = []
+    if raw_tags is not None:
+        if not isinstance(raw_tags, list) or len(raw_tags) > 20:
+            return None, "Invalid tags list"
+        for item in raw_tags:
+            if not isinstance(item, str):
+                return None, "Invalid tag entry"
+            cleaned_tag = item.strip()[:64]
+            if cleaned_tag:
+                tags.append(cleaned_tag)
+
+    raw_comment = payload.get("comment")
+    comment = ""
+    if raw_comment is not None:
+        if not isinstance(raw_comment, str):
+            return None, "Invalid comment"
+        comment = raw_comment.strip()[:4000]
+
+    raw_page = payload.get("page")
+    page = None
+    if raw_page is not None:
+        if not isinstance(raw_page, str):
+            return None, "Invalid page"
+        page = raw_page.strip()[:120] or None
+
+    nps_signal = 1 if vote == "up" else (-1 if vote == "down" else 0)
+
+    cleaned: dict = {
+        "status": status,
+        "vote": vote,
+        "npsSignal": nps_signal,
+        "usefulness": usefulness,
+        "recommendToMuseums": recommend,
+        "tags": tags,
+        "comment": comment,
+    }
+    if sub_id:
+        cleaned["id"] = sub_id
+    if page is not None:
+        cleaned["page"] = page
+    return cleaned, None
+
+
 def save_submission(payload: dict) -> dict:
-    """Upsert a feedback submission by id and persist to DATA_FILE."""
+    """Upsert a validated feedback submission by id and persist to DATA_FILE."""
     with FILE_LOCK:
         data = load_data()
         submissions = data["submissions"]
@@ -111,7 +204,9 @@ def save_submission(payload: dict) -> dict:
         if existing_idx >= 0:
             merged = dict(submissions[existing_idx])
             for key, value in payload.items():
-                if value is not None:
+                if key == "createdAt":
+                    continue
+                if value is not None or key in ("vote", "usefulness", "recommendToMuseums"):
                     merged[key] = value
             merged["updatedAt"] = now
             submissions[existing_idx] = merged
@@ -120,7 +215,7 @@ def save_submission(payload: dict) -> dict:
             record = dict(payload)
             if not sub_id:
                 record["id"] = f"fb_{int(datetime.now(timezone.utc).timestamp() * 1000)}"
-            record.setdefault("createdAt", now)
+            record["createdAt"] = now
             record["updatedAt"] = now
             submissions.append(record)
             saved = record
@@ -239,16 +334,16 @@ def submissions_to_csv(submissions: list[dict]) -> bytes:
     for item in submissions:
         tags = item.get("tags")
         row = {
-            "id": item.get("id", ""),
-            "createdAt": item.get("createdAt", ""),
-            "updatedAt": item.get("updatedAt", ""),
-            "status": item.get("status", ""),
-            "vote": item.get("vote", ""),
-            "npsSignal": item.get("npsSignal", ""),
-            "usefulness": item.get("usefulness", ""),
-            "recommendToMuseums": item.get("recommendToMuseums", ""),
-            "tags": ";".join(tags) if isinstance(tags, list) else (tags or ""),
-            "comment": item.get("comment", ""),
+            "id": sanitize_csv_cell(item.get("id", "")),
+            "createdAt": sanitize_csv_cell(item.get("createdAt", "")),
+            "updatedAt": sanitize_csv_cell(item.get("updatedAt", "")),
+            "status": sanitize_csv_cell(item.get("status", "")),
+            "vote": sanitize_csv_cell(item.get("vote", "")),
+            "npsSignal": sanitize_csv_cell(item.get("npsSignal", "")),
+            "usefulness": sanitize_csv_cell(item.get("usefulness", "")),
+            "recommendToMuseums": sanitize_csv_cell(item.get("recommendToMuseums", "")),
+            "tags": sanitize_csv_cell(";".join(tags) if isinstance(tags, list) else (tags or "")),
+            "comment": sanitize_csv_cell(item.get("comment", "")),
         }
         writer.writerow(row)
     return buf.getvalue().encode("utf-8")
@@ -582,10 +677,31 @@ class LivingHeritageHandler(SimpleHTTPRequestHandler):
         if not expected:
             return True
         auth_header = self.headers.get("Authorization", "")
-        if auth_header == f"Bearer {expected}":
+        if hmac.compare_digest(auth_header, f"Bearer {expected}"):
             return True
         query_token = parse_qs(parsed_url.query).get("token", [""])[0]
-        return query_token == expected
+        return hmac.compare_digest(query_token, expected)
+
+    def _is_allowed_static_route(self, route: str) -> bool:
+        if route in ("/", "") or route in ALLOWED_STATIC_FILES:
+            return True
+        if route.startswith("/assets/") and ".." not in route.split("/"):
+            return True
+        return False
+
+    def do_HEAD(self) -> None:
+        parsed = urlparse(self.path)
+        route = parsed.path
+        if route == "/healthz":
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        if not self._is_allowed_static_route(route):
+            self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+            return
+        super().do_HEAD()
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -619,6 +735,10 @@ class LivingHeritageHandler(SimpleHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(csv_bytes)
+            return
+
+        if not self._is_allowed_static_route(route):
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
             return
 
         super().do_GET()
@@ -663,11 +783,12 @@ class LivingHeritageHandler(SimpleHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON"})
             return
 
-        if not isinstance(payload, dict):
-            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Expected JSON object"})
+        cleaned, err = validate_submission_payload(payload)
+        if err or cleaned is None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": err or "Invalid payload"})
             return
 
-        result = save_submission(payload)
+        result = save_submission(cleaned)
         self._send_json(HTTPStatus.OK, result)
 
 

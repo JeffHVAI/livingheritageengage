@@ -1,0 +1,139 @@
+import wixData from 'wix-data';
+
+const COLLECTION = 'LivingHeritageFeedback';
+const ALLOWED_VOTES = new Set(['up', 'down']);
+const ALLOWED_STATUSES = new Set(['vote_only', 'completed']);
+const ALLOWED_RECOMMEND = new Set(['yes', 'maybe', 'no']);
+const ID_PATTERN = /^[A-Za-z0-9._-]{1,80}$/;
+
+function validatePayload(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return { error: 'Expected JSON object' };
+    }
+
+    const rawId = payload.id != null ? String(payload.id).trim() : '';
+    if (rawId && !ID_PATTERN.test(rawId)) {
+        return { error: 'Invalid submission id' };
+    }
+
+    const vote = payload.vote !== undefined ? payload.vote : null;
+    if (vote !== null && (typeof vote !== 'string' || !ALLOWED_VOTES.has(vote))) {
+        return { error: 'Invalid vote value' };
+    }
+
+    const status = payload.status != null ? payload.status : 'completed';
+    if (typeof status !== 'string' || !ALLOWED_STATUSES.has(status)) {
+        return { error: 'Invalid status value' };
+    }
+
+    let usefulness = payload.usefulness !== undefined ? payload.usefulness : null;
+    if (usefulness !== null) {
+        if (typeof usefulness !== 'number' || !Number.isInteger(usefulness) || usefulness < 1 || usefulness > 5) {
+            return { error: 'Usefulness must be an integer between 1 and 5' };
+        }
+    }
+
+    const recommendToMuseums = payload.recommendToMuseums !== undefined ? payload.recommendToMuseums : null;
+    if (recommendToMuseums !== null && (typeof recommendToMuseums !== 'string' || !ALLOWED_RECOMMEND.has(recommendToMuseums))) {
+        return { error: 'Invalid recommendToMuseums value' };
+    }
+
+    const tags = [];
+    if (payload.tags !== undefined && payload.tags !== null) {
+        if (!Array.isArray(payload.tags) || payload.tags.length > 20) {
+            return { error: 'Invalid tags list' };
+        }
+        for (const item of payload.tags) {
+            if (typeof item !== 'string') {
+                return { error: 'Invalid tag entry' };
+            }
+            const cleanTag = item.trim().slice(0, 64);
+            if (cleanTag) tags.push(cleanTag);
+        }
+    }
+
+    let comment = '';
+    if (payload.comment !== undefined && payload.comment !== null) {
+        if (typeof payload.comment !== 'string') {
+            return { error: 'Invalid comment' };
+        }
+        comment = payload.comment.trim().slice(0, 4000);
+    }
+
+    let page = null;
+    if (payload.page !== undefined && payload.page !== null) {
+        if (typeof payload.page !== 'string') {
+            return { error: 'Invalid page' };
+        }
+        page = payload.page.trim().slice(0, 120) || null;
+    }
+
+    const npsSignal = vote === 'up' ? 1 : (vote === 'down' ? -1 : 0);
+
+    return {
+        cleaned: {
+            submissionId: rawId || `fb_${Date.now()}`,
+            status,
+            vote,
+            npsSignal,
+            usefulness,
+            recommendToMuseums,
+            tags,
+            comment,
+            page
+        }
+    };
+}
+
+/**
+ * Upsert a visitor feedback submission into the LivingHeritageFeedback CMS collection.
+ * @param {object} payload
+ * @returns {Promise<{ok: boolean, submission?: object, error?: string}>}
+ */
+export async function submitFeedback(payload) {
+    const { cleaned, error } = validatePayload(payload);
+    if (error) {
+        return { ok: false, error };
+    }
+
+    const now = new Date();
+    try {
+        const existingRes = await wixData
+            .query(COLLECTION)
+            .eq('submissionId', cleaned.submissionId)
+            .limit(1)
+            .find({ suppressAuth: true });
+
+        let saved;
+        if (existingRes.items.length > 0) {
+            const existing = existingRes.items[0];
+            const updated = {
+                ...existing,
+                status: cleaned.status,
+                vote: cleaned.vote,
+                npsSignal: cleaned.npsSignal,
+                usefulness: cleaned.usefulness,
+                recommendToMuseums: cleaned.recommendToMuseums,
+                tags: cleaned.tags,
+                comment: cleaned.comment,
+                updatedAt: now
+            };
+            if (cleaned.page !== null) {
+                updated.page = cleaned.page;
+            }
+            saved = await wixData.update(COLLECTION, updated, { suppressAuth: true });
+        } else {
+            const record = {
+                ...cleaned,
+                createdAt: now,
+                updatedAt: now
+            };
+            saved = await wixData.insert(COLLECTION, record, { suppressAuth: true });
+        }
+
+        return { ok: true, submission: saved };
+    } catch (err) {
+        console.error('submitFeedback error:', err);
+        return { ok: false, error: 'Unable to save feedback right now. Please try again.' };
+    }
+}
